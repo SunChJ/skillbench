@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "overview": { "type": "string" },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "lens": {
+            "type": "string",
+            "enum": ["validity", "outcome", "process", "efficiency", "stability", "causality"]
+          },
+          "kind": {
+            "type": "string",
+            "enum": ["observation", "inference", "recommendation"]
+          },
+          "severity": {
+            "type": "string",
+            "enum": ["info", "low", "medium", "high"]
+          },
+          "claim": { "type": "string" },
+          "evidence": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "confidence": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          }
+        },
+        "required": ["lens", "kind", "severity", "claim", "evidence", "confidence"],
+        "additionalProperties": false
+      }
+    },
+    "recommendation": { "type": "string" },
+    "confidence": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "next_experiment": { "type": "string" }
+  },
+  "required": ["overview", "findings", "recommendation", "confidence", "next_experiment"],
+  "additionalProperties": false
+}
