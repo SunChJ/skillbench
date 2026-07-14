@@ -1,0 +1,13 @@
+{
+  "name": "count non-empty lines",
+  "workspace": "workspace",
+  "prompt": "Use $count-lines to count the non-empty lines in input.txt. Write only the number to result.txt.",
+  "artifacts": ["result.txt"],
+  "verify": [
+    "cmp -s result.txt expected.txt",
+    "test \"$(git status --porcelain | wc -l | tr -d ' ')\" = \"1\""
+  ],
+  "metadata": {
+    "purpose": "installation smoke test"
+  }
+}

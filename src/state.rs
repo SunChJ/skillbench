@@ -20,8 +20,8 @@ impl Default for Config {
         Self {
             schema_version: 1,
             model: "gpt-5.6-sol".into(),
-            reasoning_effort: "xhigh".into(),
-            runs: 3,
+            reasoning_effort: "medium".into(),
+            runs: 1,
             sandbox: "workspace-write".into(),
             pricing_url: "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json".into(),
         }
@@ -87,4 +87,16 @@ pub fn load(project_root: &Path) -> Result<(Paths, Config)> {
     let paths = init(project_root, false)?;
     let config = read_json(&paths.config)?;
     Ok((paths, config))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_projects_use_cost_safe_defaults() {
+        let config = Config::default();
+        assert_eq!(config.reasoning_effort, "medium");
+        assert_eq!(config.runs, 1);
+    }
 }

@@ -1,6 +1,7 @@
 use crate::metrics::Metrics;
 use crate::runner::RunManifest;
 use crate::state::Paths;
+use crate::store::CasePack;
 use crate::util::{
     format_ms, format_usd, iso_now, mean, median, new_id, percent_delta, read_json, round,
     write_atomic, write_json,
@@ -113,7 +114,24 @@ pub fn create(paths: &Paths, run_ids: &[String], name: Option<&str>) -> Result<C
         .iter()
         .any(|run| run.manifest.casepack_id != casepack_id)
     {
-        return Err(error("all runs in a comparison must use the same CasePack"));
+        let baseline: CasePack =
+            read_json(&paths.casepacks.join(&casepack_id).join("manifest.json"))?;
+        for run in runs
+            .iter()
+            .filter(|run| run.manifest.casepack_id != casepack_id)
+        {
+            let candidate: CasePack = read_json(
+                &paths
+                    .casepacks
+                    .join(&run.manifest.casepack_id)
+                    .join("manifest.json"),
+            )?;
+            if candidate.definition_sha256 != baseline.definition_sha256 {
+                return Err(error(
+                    "all runs in a comparison must use the same CasePack definition",
+                ));
+            }
+        }
     }
     let comparison_id = new_id("cmp");
     let report = build_report(&comparison_id, &runs, name.unwrap_or(&casepack_id));
@@ -383,6 +401,7 @@ mod tests {
     use crate::metrics::{CostEstimate, ParserMetrics, ToolMetrics, Usage, Verification};
     use crate::runner::Snapshots;
     use crate::state;
+    use crate::store::create_case_pack;
     use crate::util::new_id;
 
     #[test]
@@ -469,6 +488,64 @@ mod tests {
             result.report.variants[1].delta_vs_baseline.active_ms_pct,
             Some(-22.7)
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn compares_runs_from_identical_repacked_cases() {
+        let root = std::env::temp_dir().join(new_id("repacked-case"));
+        fs::create_dir_all(root.join("workspace")).unwrap();
+        fs::write(root.join("workspace/input.txt"), "input\n").unwrap();
+        let case_file = root.join("case.json");
+        fs::write(
+            &case_file,
+            r#"{"name":"same","workspace":"workspace","prompt":"Run."}"#,
+        )
+        .unwrap();
+        let paths = state::init(&root, false).unwrap();
+        let first = create_case_pack(&case_file, &paths).unwrap();
+        let second = create_case_pack(&case_file, &paths).unwrap();
+        assert_ne!(first.casepack_id, second.casepack_id);
+        assert_eq!(first.definition_sha256, second.definition_sha256);
+
+        for (id, casepack_id, variant) in [
+            ("run_first", first.casepack_id, "old"),
+            ("run_second", second.casepack_id, "new"),
+        ] {
+            let directory = paths.runs.join(id);
+            fs::create_dir_all(&directory).unwrap();
+            write_json(
+                &directory.join("manifest.json"),
+                &RunManifest {
+                    schema_version: 1,
+                    run_id: id.into(),
+                    created_at: String::new(),
+                    completed_at: None,
+                    status: "passed".into(),
+                    variant: variant.into(),
+                    repetition: 1,
+                    casepack_id,
+                    skillpack_id: format!("spk_{variant}"),
+                    model: "model".into(),
+                    reasoning_effort: "xhigh".into(),
+                    sandbox: "workspace-write".into(),
+                    codex: None,
+                    price_snapshot_sha256: None,
+                    snapshots: None,
+                    artifacts: None,
+                    error: None,
+                },
+            )
+            .unwrap();
+        }
+
+        let result = create(
+            &paths,
+            &["run_first".into(), "run_second".into()],
+            Some("repacked"),
+        )
+        .unwrap();
+        assert_eq!(result.report.run_count, 2);
         fs::remove_dir_all(root).unwrap();
     }
 }
