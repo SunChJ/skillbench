@@ -1,4 +1,4 @@
-# skillbench-cli
+# SkillBench
 
 `skillbench` is a single Rust binary that compares frozen skill versions in fresh Codex sessions
 and keeps the evidence needed for later AI or human analysis. It uses the filesystem and JSONL
@@ -7,7 +7,9 @@ only; no service or database is required.
 ## Install
 
 ```sh
-cargo install --path ./skillbench-cli
+git clone https://github.com/SunChJ/skillbench.git
+cd skillbench
+cargo install --path .
 skillbench init
 ```
 
