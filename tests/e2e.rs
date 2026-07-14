@@ -1,7 +1,7 @@
 use serde_json::Value;
 use skillbench_cli::util::new_id;
 use std::fs;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -83,7 +83,8 @@ printf '%s\n' \
     let mut path = bin.into_os_string();
     path.push(":");
     path.push(std::env::var_os("PATH").unwrap_or_default());
-    let output = Command::new(env!("CARGO_BIN_EXE_skillbench"))
+
+    let preflight = Command::new(env!("CARGO_BIN_EXE_skillbench"))
         .args([
             "bench",
             case_file.to_str().unwrap(),
@@ -91,6 +92,34 @@ printf '%s\n' \
             &format!("old={}", old.display()),
             "--variant",
             &format!("new={}", new.display()),
+            "--runs",
+            "1",
+            "--dry-run",
+            "--root",
+            root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(preflight.status.success());
+    let plan: Value = serde_json::from_slice(&preflight.stdout).unwrap();
+    let casepack = plan["casepack_id"].as_str().unwrap();
+    let old_pack = plan["variants"][0]["skillpack_id"].as_str().unwrap();
+    let new_pack = plan["variants"][1]["skillpack_id"].as_str().unwrap();
+    assert!(
+        fs::read_dir(root.join(".skillbench/runs"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_skillbench"))
+        .args([
+            "bench",
+            casepack,
+            "--variant",
+            &format!("old={old_pack}"),
+            "--variant",
+            &format!("new={new_pack}"),
             "--runs",
             "1",
             "--offline",
@@ -183,5 +212,117 @@ printf '%s\n' \
         assert!(run.join("session.jsonl").is_file());
         assert!(run.join("artifacts/output.txt").is_file());
     }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupt_marks_run_aborted_and_removes_temp_directory() {
+    use std::time::{Duration, Instant};
+
+    let root = std::env::temp_dir().join(new_id("interrupt"));
+    let workspace = root.join("workspace");
+    let old = root.join("old");
+    let new = root.join("new");
+    let bin = root.join("bin");
+    for directory in [&workspace, &old, &new, &bin] {
+        fs::create_dir_all(directory).unwrap();
+    }
+    fs::write(workspace.join("input.txt"), "input\n").unwrap();
+    for directory in [&old, &new] {
+        fs::write(
+            directory.join("SKILL.md"),
+            "---\nname: demo\ndescription: demo\n---\n\n# Demo\n",
+        )
+        .unwrap();
+    }
+    let case_file = root.join("case.json");
+    fs::write(
+        &case_file,
+        r#"{"name":"interrupt","workspace":"workspace","prompt":"Wait."}"#,
+    )
+    .unwrap();
+    let fake_codex = bin.join("codex");
+    fs::write(
+        &fake_codex,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "codex-cli fake"
+  exit 0
+fi
+cat >/dev/null
+touch "$CODEX_HOME/started"
+sleep 10
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut path = bin.into_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    let child = Command::new(env!("CARGO_BIN_EXE_skillbench"))
+        .args([
+            "bench",
+            case_file.to_str().unwrap(),
+            "--variant",
+            &format!("old={}", old.display()),
+            "--variant",
+            &format!("new={}", new.display()),
+            "--runs",
+            "1",
+            "--offline",
+            "--root",
+            root.to_str().unwrap(),
+        ])
+        .env("PATH", &path)
+        .env("CODEX_API_KEY", "test-only")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let run = loop {
+        let found = fs::read_dir(root.join(".skillbench/runs"))
+            .ok()
+            .and_then(|mut entries| entries.next())
+            .and_then(|entry| entry.ok())
+            .map(|entry| entry.path());
+        if let Some(run) = found {
+            let manifest: Value =
+                serde_json::from_slice(&fs::read(run.join("manifest.json")).unwrap()).unwrap();
+            let temp = std::env::temp_dir().join(format!(
+                "skillbench-{}",
+                manifest["run_id"].as_str().unwrap()
+            ));
+            if temp.join("codex-home/started").is_file() {
+                break (run, temp);
+            }
+        }
+        assert!(Instant::now() < deadline, "fake Codex did not start");
+        std::thread::sleep(Duration::from_millis(25));
+    };
+
+    let signal = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(signal.success());
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(130),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(run.0.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["status"], "aborted");
+    assert_eq!(manifest["error"], "interrupted by signal 2");
+    assert!(manifest["completed_at"].is_string());
+    assert!(!run.1.exists(), "temporary run directory was not removed");
     fs::remove_dir_all(root).unwrap();
 }

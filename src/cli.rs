@@ -19,8 +19,18 @@ pub fn main(args: Vec<String>) -> Result<()> {
         print_help();
         return Ok(());
     };
+    if rest
+        .iter()
+        .any(|argument| matches!(argument.as_str(), "--help" | "-h"))
+    {
+        print_help();
+        return Ok(());
+    }
     match command.as_str() {
         "help" | "--help" | "-h" => print_help(),
+        "version" | "--version" | "-V" => {
+            println!("skillbench {}", env!("CARGO_PKG_VERSION"));
+        }
         "init" => cmd_init(rest)?,
         "pack" => cmd_pack(rest)?,
         "bench" => cmd_bench(rest)?,
@@ -77,17 +87,18 @@ fn cmd_pack(args: &[String]) -> Result<()> {
 
 fn cmd_bench(args: &[String]) -> Result<()> {
     let args = ParsedArgs::parse(args)?;
-    let case_file = args.positionals.first().ok_or_else(|| {
-        error("usage: skillbench bench CASE --variant old=PATH --variant new=PATH")
-    })?;
+    let case_source = args
+        .positionals
+        .first()
+        .ok_or_else(|| error("usage: skillbench bench CASE_OR_PACK --variant NAME=PATH_OR_PACK"))?;
     let variants = args
         .options("variant")
         .iter()
         .map(|value| parse_variant(value))
         .collect::<Result<Vec<_>>>()?;
-    if variants.len() < 2 {
+    if variants.is_empty() {
         return Err(error(
-            "usage: skillbench bench CASE --variant old=PATH --variant new=PATH",
+            "usage: skillbench bench CASE_OR_PACK --variant NAME=PATH_OR_PACK",
         ));
     }
     let root = root_option(&args, None)?;
@@ -106,12 +117,12 @@ fn cmd_bench(args: &[String]) -> Result<()> {
         .option("sandbox")
         .unwrap_or(&config.sandbox)
         .to_string();
-    let casepack = create_case_pack(Path::new(case_file), &paths)?;
+    let casepack = resolve_case_pack(case_source, &paths)?;
     let mut skillpacks = Vec::<(String, SkillPack)>::new();
-    for (name, path) in variants {
+    for (name, source) in variants {
         skillpacks.push((
             name.clone(),
-            create_skill_pack(Path::new(&path), &paths, Some(&name))?,
+            resolve_skill_pack(&source, &paths, Some(&name))?,
         ));
     }
     if args.flag("dry-run") {
@@ -438,6 +449,24 @@ fn parse_variant(value: &str) -> Result<(String, String)> {
     Ok((name.into(), path.into()))
 }
 
+fn resolve_case_pack(source: &str, paths: &Paths) -> Result<CasePack> {
+    let path = Path::new(source);
+    if path.exists() || !source.starts_with("cpk_") {
+        return create_case_pack(path, paths);
+    }
+    read_json(&paths.casepacks.join(source).join("manifest.json"))
+        .map_err(|failure| error(format!("cannot load CasePack {source}: {failure}")))
+}
+
+fn resolve_skill_pack(source: &str, paths: &Paths, label: Option<&str>) -> Result<SkillPack> {
+    let path = Path::new(source);
+    if path.exists() || !source.starts_with("spk_") {
+        return create_skill_pack(path, paths, label);
+    }
+    read_json(&paths.skillpacks.join(source).join("manifest.json"))
+        .map_err(|failure| error(format!("cannot load SkillPack {source}: {failure}")))
+}
+
 fn print_json(value: &impl Serialize) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
@@ -461,6 +490,20 @@ struct ParsedArgs {
 impl ParsedArgs {
     fn parse(args: &[String]) -> Result<Self> {
         let booleans = ["help", "json", "offline", "dry-run", "force"];
+        let values = [
+            "root",
+            "label",
+            "variant",
+            "runs",
+            "model",
+            "reasoning",
+            "sandbox",
+            "name",
+            "by",
+            "file",
+            "author",
+            "url",
+        ];
         let mut positionals = Vec::new();
         let mut options: HashMap<String, Vec<String>> = HashMap::new();
         let mut flags = HashSet::new();
@@ -471,10 +514,19 @@ impl ParsedArgs {
                 flags.insert("help".into());
             } else if let Some(option) = token.strip_prefix("--") {
                 if let Some((key, value)) = option.split_once('=') {
+                    if booleans.contains(&key) {
+                        return Err(error(format!("--{key} does not take a value")));
+                    }
+                    if !values.contains(&key) {
+                        return Err(error(format!("unknown option: --{key}")));
+                    }
                     options.entry(key.into()).or_default().push(value.into());
                 } else if booleans.contains(&option) {
                     flags.insert(option.into());
                 } else {
+                    if !values.contains(&option) {
+                        return Err(error(format!("unknown option: --{option}")));
+                    }
                     index += 1;
                     let value = args
                         .get(index)
@@ -521,10 +573,11 @@ fn print_help() {
         r#"skillbench — reproducible Codex skill benchmarks
 
 Usage:
+  skillbench --version
   skillbench init [DIR]
   skillbench pack skill PATH [--label NAME]
   skillbench pack case CASE.json
-  skillbench bench CASE.json --variant old=PATH --variant new=PATH [--runs 3]
+  skillbench bench CASE.json|CPK_ID --variant NAME=PATH|SPK_ID [...] [--runs N]
   skillbench compare RUN_ID...
   skillbench analyze COMPARISON_ID [--by human|codex]
   skillbench analyze resume ANALYSIS_ID "follow-up"
@@ -538,8 +591,11 @@ Usage:
 Common options:
   --root DIR        project containing .skillbench (default: current directory)
   --model MODEL     Codex model (default: gpt-5.6-sol)
-  --reasoning LEVEL reasoning effort (default: xhigh)
-  --offline         do not fetch a missing LiteLLM price snapshot"#
+  --reasoning LEVEL reasoning effort (default: medium)
+  --sandbox MODE    read-only, workspace-write, or danger-full-access
+  --runs N          repetitions per variant (default: 1)
+  --dry-run         freeze inputs and print the plan; zero Codex calls
+  --offline         do not fetch a missing price snapshot; Codex still runs"#
     );
 }
 
@@ -559,5 +615,57 @@ mod tests {
         .unwrap();
         assert_eq!(args.options("variant"), &["old=one", "new=two"]);
         assert!(args.flag("dry-run"));
+    }
+
+    #[test]
+    fn rejects_unknown_options() {
+        let error = ParsedArgs::parse(&["--run".into(), "3".into()])
+            .err()
+            .expect("unknown option should fail");
+        assert_eq!(error.to_string(), "unknown option: --run");
+    }
+
+    #[test]
+    fn subcommand_help_does_not_execute_the_command() {
+        let root = std::env::temp_dir().join(crate::util::new_id("help"));
+        main(vec![
+            "init".into(),
+            root.to_string_lossy().into_owned(),
+            "--help".into(),
+        ])
+        .unwrap();
+        assert!(!root.join(".skillbench").exists());
+    }
+
+    #[test]
+    fn resolves_previously_frozen_pack_ids() {
+        let root = std::env::temp_dir().join(crate::util::new_id("frozen-inputs"));
+        let workspace = root.join("workspace");
+        let skill = root.join("skill");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(workspace.join("input.txt"), "input\n").unwrap();
+        fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: frozen\ndescription: frozen\n---\n\n# Frozen\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("case.json"),
+            r#"{"name":"frozen","workspace":"workspace","prompt":"Use $frozen."}"#,
+        )
+        .unwrap();
+        let paths = state::init(&root, false).unwrap();
+        let casepack = create_case_pack(&root.join("case.json"), &paths).unwrap();
+        let skillpack = create_skill_pack(&skill, &paths, Some("baseline")).unwrap();
+
+        let resolved_case = resolve_case_pack(&casepack.casepack_id, &paths).unwrap();
+        let resolved_skill =
+            resolve_skill_pack(&skillpack.skillpack_id, &paths, Some("ignored")).unwrap();
+        assert_eq!(resolved_case.workspace_sha256, casepack.workspace_sha256);
+        assert_eq!(resolved_skill.tree_sha256, skillpack.tree_sha256);
+        assert_eq!(resolved_case.casepack_id, casepack.casepack_id);
+        assert_eq!(resolved_skill.skillpack_id, skillpack.skillpack_id);
+        fs::remove_dir_all(root).unwrap();
     }
 }

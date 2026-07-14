@@ -174,7 +174,7 @@ pub fn collect_metrics(
         cost,
         tools: ToolMetrics {
             calls: rollout.tool_calls.max(exec.tool_calls),
-            errors: rollout.tool_errors + exec.errors,
+            errors: rollout.tool_errors.max(exec.errors),
             reasoning_items: rollout.reasoning_items.max(exec.reasoning_items),
         },
         parser: ParserMetrics {
@@ -261,6 +261,17 @@ fn parse_exec_events(path: &Path) -> Result<ExecStats> {
                 Some("agent_message" | "plan") | None => {}
                 Some(_) => tool_calls += 1,
             },
+            Some("item.completed") => {
+                let item = event.get("item").unwrap_or(&Value::Null);
+                let item_type = item.get("type").and_then(Value::as_str);
+                if !matches!(
+                    item_type,
+                    Some("reasoning" | "agent_message" | "plan") | None
+                ) && item_failed(item)
+                {
+                    errors += 1;
+                }
+            }
             _ => {}
         }
     }
@@ -271,6 +282,17 @@ fn parse_exec_events(path: &Path) -> Result<ExecStats> {
         reasoning_items,
         skipped,
     })
+}
+
+fn item_failed(item: &Value) -> bool {
+    item.get("exit_code")
+        .and_then(Value::as_i64)
+        .is_some_and(|code| code != 0)
+        || matches!(
+            item.get("status").and_then(Value::as_str),
+            Some("failed" | "error")
+        )
+        || item.get("error").is_some_and(|error| !error.is_null())
 }
 
 fn parse_rollout(path: &Path, wait_rules: &[WaitRule]) -> Result<RolloutStats> {
@@ -625,6 +647,36 @@ mod tests {
         assert_eq!(metrics.active_ms, 5000.0);
         assert_eq!(metrics.cache_hit_ratio, Some(0.8));
         assert_eq!(metrics.cost.unwrap().total, Some(0.00044));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn counts_nonzero_tool_exit_once_across_event_sources() {
+        let dir = std::env::temp_dir().join(new_id("tool-error"));
+        fs::create_dir_all(&dir).unwrap();
+        let events = dir.join("events.jsonl");
+        let session = dir.join("session.jsonl");
+        fs::write(
+            &events,
+            concat!(
+                "{\"type\":\"item.started\",\"item\":{\"type\":\"command_execution\"}}\n",
+                "{\"type\":\"item.completed\",\"item\":{\"type\":\"command_execution\",\"exit_code\":1,\"status\":\"failed\"}}\n",
+                "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":10,\"cached_input_tokens\":0,\"output_tokens\":1,\"reasoning_output_tokens\":0}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &session,
+            concat!(
+                "{\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"exec_command\",\"arguments\":\"{\\\"cmd\\\":\\\"false\\\"}\"}}\n",
+                "{\"timestamp\":\"2026-01-01T00:00:01.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\"Process exited with code 1\"}}\n"
+            ),
+        )
+        .unwrap();
+
+        let metrics = collect_metrics(&events, Some(&session), 1000.0, &[], None, "model").unwrap();
+        assert_eq!(metrics.tools.calls, 1);
+        assert_eq!(metrics.tools.errors, 1);
         fs::remove_dir_all(dir).unwrap();
     }
 }

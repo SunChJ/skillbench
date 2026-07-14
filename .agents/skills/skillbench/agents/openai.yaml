@@ -1,0 +1,4 @@
+interface:
+  display_name: "SkillBench"
+  short_description: "Benchmark Codex skills with frozen evidence"
+  default_prompt: "Use $skillbench to design and run a cost-conscious benchmark for this skill change."

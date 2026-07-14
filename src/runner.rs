@@ -1,4 +1,7 @@
-use crate::codex::{CodexRequest, command_version, run_codex, run_command, run_shell};
+use crate::codex::{
+    CodexRequest, check_interrupted, command_version, is_interrupted, run_codex, run_command,
+    run_shell,
+};
 use crate::metrics::{Metrics, Verification, VerifyResult, collect_metrics};
 use crate::prices::PriceSnapshot;
 use crate::state::Paths;
@@ -133,14 +136,19 @@ pub fn execute(request: RunRequest<'_>) -> Result<RunOutcome> {
             })
         }
         Err(failure) => {
+            let interrupted = is_interrupted(failure.as_ref());
             manifest.completed_at = Some(iso_now());
-            manifest.status = "error".into();
+            manifest.status = if interrupted { "aborted" } else { "error" }.into();
             manifest.error = Some(failure.to_string());
             write_json(&run_dir.join("manifest.json"), &manifest)?;
-            Ok(RunOutcome {
-                manifest,
-                metrics: None,
-            })
+            if interrupted {
+                Err(failure)
+            } else {
+                Ok(RunOutcome {
+                    manifest,
+                    metrics: None,
+                })
+            }
         }
     }
 }
@@ -152,6 +160,7 @@ fn execute_inner(
     codex_home: &Path,
     manifest: &mut RunManifest,
 ) -> Result<Metrics> {
+    check_interrupted()?;
     materialize_tree(request.paths, &request.casepack.workspace_sha256, worktree)?;
     let skill_target = worktree
         .join(".agents/skills")
@@ -180,7 +189,9 @@ fn execute_inner(
         signal: codex.signal.clone(),
     });
 
+    check_interrupted()?;
     let verification = run_verifications(&request.casepack.verify, worktree, run_dir)?;
+    check_interrupted()?;
     capture_git(worktree, run_dir)?;
     let final_tree = pack_directory(worktree, request.paths, &[])?;
     let artifacts = capture_artifacts(
@@ -239,6 +250,7 @@ fn run_verifications(commands: &[String], cwd: &Path, run_dir: &Path) -> Result<
     fs::create_dir_all(&directory)?;
     let mut results = Vec::new();
     for (index, command) in commands.iter().enumerate() {
+        check_interrupted()?;
         let stdout = directory.join(format!("{}.stdout.log", index + 1));
         let stderr = directory.join(format!("{}.stderr.log", index + 1));
         let (exit_code, duration_ms) = run_shell(command, cwd, &stdout, &stderr)?;

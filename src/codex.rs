@@ -4,11 +4,64 @@ use std::env;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+
+static INTERRUPT_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+#[derive(Debug)]
+pub struct Interrupted {
+    signal: i32,
+}
+
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "interrupted by signal {}", self.signal)
+    }
+}
+
+impl std::error::Error for Interrupted {}
+
+#[cfg(unix)]
+extern "C" fn record_interrupt(signal: libc::c_int) {
+    INTERRUPT_SIGNAL.store(signal, Ordering::Relaxed);
+}
+
+pub fn install_interrupt_handler() -> Result<()> {
+    INTERRUPT_SIGNAL.store(0, Ordering::Relaxed);
+    #[cfg(unix)]
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        let handler = record_interrupt as *const () as libc::sighandler_t;
+        let previous = unsafe { libc::signal(signal, handler) };
+        if previous == libc::SIG_ERR {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
+}
+
+pub fn check_interrupted() -> Result<()> {
+    let signal = INTERRUPT_SIGNAL.load(Ordering::Relaxed);
+    if signal != 0 {
+        Err(Interrupted { signal }.into())
+    } else {
+        Ok(())
+    }
+}
+
+pub fn is_interrupted(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    error.downcast_ref::<Interrupted>().is_some()
+}
+
+pub fn interrupt_signal(error: &(dyn std::error::Error + Send + Sync + 'static)) -> Option<i32> {
+    error
+        .downcast_ref::<Interrupted>()
+        .map(|interrupted| interrupted.signal)
+}
 
 #[derive(Debug)]
 pub struct ProcessResult {
@@ -94,6 +147,7 @@ pub fn run_codex(request: CodexRequest<'_>) -> Result<CodexResult> {
 
     let started = Instant::now();
     let run = (|| -> Result<std::process::ExitStatus> {
+        check_interrupted()?;
         let mut child = Command::new("codex")
             .args(&args)
             .current_dir(request.cwd)
@@ -107,7 +161,7 @@ pub fn run_codex(request: CodexRequest<'_>) -> Result<CodexResult> {
             .take()
             .ok_or_else(|| error("failed to open Codex stdin"))?
             .write_all(request.prompt.as_bytes())?;
-        Ok(child.wait()?)
+        wait_for_child(&mut child)
     })();
     if let Some(path) = auth_path {
         let _ = fs::remove_file(path);
@@ -173,17 +227,34 @@ pub fn run_shell(
     stderr_path: &Path,
 ) -> Result<(i32, f64)> {
     let started = Instant::now();
-    let status = Command::new("sh")
+    check_interrupted()?;
+    let mut child = Command::new("sh")
         .args(["-c", command])
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::from(File::create(stdout_path)?))
         .stderr(Stdio::from(File::create(stderr_path)?))
-        .status()?;
+        .spawn()?;
+    let status = wait_for_child(&mut child)?;
     Ok((
         status.code().unwrap_or(1),
         started.elapsed().as_secs_f64() * 1000.0,
     ))
+}
+
+fn wait_for_child(child: &mut Child) -> Result<ExitStatus> {
+    loop {
+        let signal = INTERRUPT_SIGNAL.load(Ordering::Relaxed);
+        if signal != 0 {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Interrupted { signal }.into());
+        }
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 
 fn install_auth(codex_home: &Path) -> Result<Option<PathBuf>> {
